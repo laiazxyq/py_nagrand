@@ -1,0 +1,356 @@
+
+#!/usr/bin/env python3
+# -*- coding: utf-8 -*-
+
+"""
+xcode_rename_totally.py
+https://stackoverflow.com/questions/33370175/how-do-i-completely-rename-an-xcode-project-i-e-inclusive-of-folders
+
+Rename an Xcode project *totally* following the manual steps:
+
+Step 1  - Project name in .xcodeproj/project.pbxproj (and related text files)
+Step 2  - Schemes rename
+Step 3  - Folder rename (master folder & source folder), fix broken refs
+Step 4  - Build settings paths (Info.plist / Product Name / Bundle ID / Prefix Header /
+          Development Assets / Code Signing Entitlements)
+Step 5  - Tests (same as step 3, automatically covered)
+Step 6  - Core Data model paths (if match old name, covered by text & path replacement)
+Step 7  - (Cannot clean/build here) -> print tips
+Extra   - storyboard: customModule="OldName" -> "NewName"
+
+- Works with case-variants (MyTest, MY_TEST, my-test, etc.)
+- Skips binaries
+- Handles case-only rename safely on macOS
+- Uses git mv only when inside the same repo
+"""
+
+from pathlib import Path
+import os, sys, re, shutil, subprocess, time
+
+# -------------------- Config (edit at bottom) --------------------
+
+TEXT_EXTS = {
+    ".pbxproj", ".xcscheme", ".xcworkspace", ".xcconfig", ".entitlements", ".plist",
+    ".swift", ".m", ".mm", ".h", ".hpp", ".c", ".cc", ".cpp", ".metal",
+    ".sh", ".bash", ".zsh", ".py", ".rb", ".js", ".ts", ".json", ".yml", ".yaml",
+    ".xml", ".txt", ".md", ".podspec", ".license", ".xcsettings", ".strings",
+    ".storyboard", ".xib", ".gitignore", ".gitattributes"
+}
+SCHEME_DIRS = ["xcshareddata/xcschemes", "xcuserdata"]  # we will scan both
+SKIP_DIRS = {".git", "DerivedData", "build", "Build", ".swiftpm", ".bundle", "Carthage/Build", "Pods/Target Support Files"}
+
+# -------------------- Pretty logs --------------------
+RESET = "\033[0m"; B="\033[1m"; DIM="\033[2m"
+GREEN = "\033[32m"; YELLOW = "\033[33m"; RED = "\033[31m"; CYAN = "\033[36m"; MAG="\033[35m"
+
+def info(msg):  print(f"{CYAN}•{RESET} {msg}")
+def ok(msg):    print(f"{GREEN}✔{RESET} {msg}")
+def warn(msg):  print(f"{YELLOW}⚠{RESET} {msg}")
+def err(msg):   print(f"{RED}✘{RESET} {msg}")
+
+# -------------------- Helpers --------------------
+def is_text(p: Path) -> bool:
+    if p.suffix in TEXT_EXTS: return True
+    try:
+        with p.open("rb") as f: chunk = f.read(4096)
+        if b"\x00" in chunk: return False
+        chunk.decode("utf-8", errors="strict")
+        return True
+    except Exception:
+        return False
+
+def iter_files(root: Path):
+    for dirpath, dirnames, filenames in os.walk(root):
+        parts = Path(dirpath).parts
+        if any(part in SKIP_DIRS for part in parts):
+            continue
+        for fname in filenames:
+            yield Path(dirpath) / fname
+
+def git_mv_if_same_repo(src: Path, dst: Path, dry=False, verbose=True) -> bool:
+    try:
+        top_src = subprocess.check_output(["git", "rev-parse", "--show-toplevel"], cwd=str(src.parent), stderr=subprocess.DEVNULL).decode().strip()
+        top_dst = subprocess.check_output(["git", "rev-parse", "--show-toplevel"], cwd=str(dst.parent), stderr=subprocess.DEVNULL).decode().strip()
+        if os.path.realpath(top_src) != os.path.realpath(top_dst):
+            return False
+        if verbose: info(f"[git mv] {src} -> {dst}")
+        if not dry:
+            subprocess.run(["git", "mv", src.as_posix(), dst.as_posix()], cwd=str(src.parent), stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=True)
+        return True
+    except Exception:
+        return False
+
+def safe_rename(src: Path, dst: Path, dry=False, verbose=True):
+    if src.resolve() == dst.resolve(): return
+    if verbose: info(f"[rename] {src} -> {dst}")
+    if dry: return
+    dst.parent.mkdir(parents=True, exist_ok=True)
+    # case-only on macOS
+    if src.name.lower() == dst.name.lower() and src.name != dst.name and src.parent == dst.parent:
+        tmp = src.with_name(src.name + ".tmp___casefix")
+        src.rename(tmp); tmp.rename(dst)
+    else:
+        src.rename(dst)
+
+def backup_dir(root: Path) -> Path:
+    ts = time.strftime("%Y%m%d-%H%M%S")
+    b = root.parent / f"{root.name}.backup.{ts}"
+    shutil.copytree(root, b)
+    return b
+
+def read_text(p: Path):
+    try:
+        return p.read_text(encoding="utf-8")
+    except Exception:
+        return None
+
+def write_text(p: Path, s: str, dry=False):
+    if not dry:
+        p.write_text(s, encoding="utf-8")
+
+# -------------- Name variants (lower/pascal/camel/UPPER/snake/kebab/spaced) --------------
+def split_words(name: str):
+    tokens = re.findall(r"[A-Z]+(?=[A-Z][a-z0-9])|[A-Z]?[a-z0-9]+|[A-Z]+|\d+", name.replace("-", " ").replace("_", " "))
+    return [t.lower() for t in tokens] if tokens else [name.lower()]
+
+def variants(s: str):
+    w = split_words(s)
+    lower = "".join(w)
+    pascal = "".join(x.capitalize() for x in w)
+    camel = (w[0] + "".join(x.capitalize() for x in w[1:])) if w else lower
+    upper = lower.upper()
+    snake = "_".join(w); upper_snake = snake.upper()
+    kebab = "-".join(w); spaced = " ".join(x.capitalize() for x in w)
+    return [s, lower, pascal, camel, upper, snake, upper_snake, kebab, spaced]
+
+def build_pairs(old_name: str, new_name: str):
+    ov = variants(old_name); nv = variants(new_name)
+    pairs = []
+    for i, o in enumerate(ov):
+        n = nv[i] if i < len(nv) else nv[0]
+        if o != n:
+            pairs.append((o, n))
+    # de-dup keep order
+    seen=set(); uniq=[]
+    for a,b in pairs:
+        key=(a,b)
+        if key not in seen:
+            seen.add(key); uniq.append((a,b))
+    return uniq
+
+def replace_variants_in_text(s: str, pairs):
+    orig = s
+    for o, n in pairs:
+        if o in s:
+            s = s.replace(o, n)
+    return (s != orig), s
+
+# -------------------- Step implementations --------------------
+def step0_detect_names(project_root: Path, new_name: str):
+    # infer old name from .xcodeproj or folder
+    xcodeprojs = list(project_root.glob("*.xcodeproj"))
+    if xcodeprojs:
+        old = xcodeprojs[0].stem
+    else:
+        old = project_root.name
+    return old, new_name
+
+def step1_project_and_text(project_root: Path, old, new, dry):
+    print(f"\n{B}Step 1 — Rename project (pbxproj & text){RESET}")
+    pairs = build_pairs(old, new)
+    touched = 0
+
+    # rename *.xcodeproj itself first
+    for p in project_root.glob("*.xcodeproj"):
+        if old in p.stem or any(o in p.name for o,_ in pairs):
+            new_name = p.name
+            for o,n in pairs: new_name = new_name.replace(o,n)
+            dst = p.with_name(new_name)
+            if not git_mv_if_same_repo(p,dst,dry) : safe_rename(p,dst,dry)
+
+    # workspace rename (if exists)
+    for p in project_root.glob("*.xcworkspace"):
+        if any(o in p.name for o,_ in pairs):
+            new_name = p.name
+            for o,n in pairs: new_name = new_name.replace(o,n)
+            dst = p.with_name(new_name)
+            if not git_mv_if_same_repo(p,dst,dry) : safe_rename(p,dst,dry)
+
+    # patch project.pbxproj, workspace data, any text files
+    for f in iter_files(project_root):
+        if not is_text(f): continue
+        s = read_text(f)
+        if s is None: continue
+        changed, new_s = replace_variants_in_text(s, pairs)
+        if changed:
+            info(f"[content] {f}")
+            write_text(f,new_s,dry); touched += 1
+
+    ok(f"Patched text files: {touched}")
+
+def step2_schemes(project_root: Path, old, new, dry):
+    print(f"\n{B}Step 2 — Rename schemes{RESET}")
+    pairs = build_pairs(old,new)
+    count = 0
+    for proj in project_root.glob("*.xcodeproj"):
+        for sub in SCHEME_DIRS:
+            d = proj / sub
+            if not d.exists(): continue
+            for scm in d.rglob("*.xcscheme"):
+                new_name = scm.name
+                for o,n in pairs: new_name = new_name.replace(o,n)
+                if new_name != scm.name:
+                    dst = scm.with_name(new_name)
+                    safe_rename(scm,dst,dry)
+                    count += 1
+    ok(f"Renamed schemes: {count}")
+
+def step3_folders_and_refs(project_root: Path, old, new, dry):
+    print(f"\n{B}Step 3 — Rename folders and fix references{RESET}")
+    pairs = build_pairs(old,new)
+
+    # rename any folder/file whose name contains old variants (deep-first)
+    candidates = set()
+    for f in iter_files(project_root):
+        # include file and its parents up to root
+        for p in [f] + list(f.parents):
+            if project_root in p.parents or p==project_root:
+                if any(o in p.name for o,_ in pairs):
+                    candidates.add(p)
+    # deep first
+    items = sorted(candidates, key=lambda p: len(p.as_posix()), reverse=True)
+    renamed=0
+    for p in items:
+        new_base = p.name
+        for o,n in pairs: new_base = new_base.replace(o,n)
+        if new_base != p.name:
+            dst = p.with_name(new_base)
+            if not git_mv_if_same_repo(p,dst,dry): safe_rename(p,dst,dry)
+            renamed += 1
+
+    # fix .pbxproj/.xcworkspace/.xcscheme content again after path moves
+    touched=0
+    for f in iter_files(project_root):
+        if not is_text(f): continue
+        s = read_text(f)
+        if s is None: continue
+        changed, new_s = replace_variants_in_text(s, pairs)
+        if changed:
+            info(f"[relink] {f}")
+            write_text(f,new_s,dry); touched += 1
+
+    ok(f"Renamed FS items: {renamed}; Relinked text refs: {touched}")
+
+def step4_build_settings_extras(project_root: Path, old, new, dry):
+    print(f"\n{B}Step 4 — Update build settings (plist/bundle id/prefix/dev assets/entitlements){RESET}")
+    # We operate textually in project.pbxproj (covers targets incl. tests)
+    pairs = build_pairs(old,new)
+    patched = 0
+    for pbx in project_root.rglob("*.xcodeproj/project.pbxproj"):
+        s = read_text(pbx)
+        if s is None: continue
+
+        # Gentle heuristics:
+        # - Info.plist paths
+        # - PRODUCT_BUNDLE_IDENTIFIER segments matching old
+        # - PRODUCT_NAME / TARGET_NAME references (textual)
+        # - GCC_PREFIX_HEADER path
+        # - DEVELOPMENT_ASSET_PATHS (SwiftUI)
+        # - CODE_SIGN_ENTITLEMENTS path
+        patterns = [
+            r'(INFOPLIST_FILE\s*=\s*)([^;]+);',
+            r'(PRODUCT_BUNDLE_IDENTIFIER\s*=\s*)([^;]+);',
+            r'(PRODUCT_NAME\s*=\s*)([^;]+);',
+            r'(GCC_PREFIX_HEADER\s*=\s*)([^;]+);',
+            r'(DEVELOPMENT_ASSET_PATHS\s*=\s*)([^;]+);',
+            r'(CODE_SIGN_ENTITLEMENTS\s*=\s*)([^;]+);',
+        ]
+
+        updated = s
+        for pat in patterns:
+            def repl(m):
+                key, val = m.group(1), m.group(2)
+                new_val = val
+                for o,n in pairs:
+                    if o in new_val:
+                        new_val = new_val.replace(o,n)
+                return key + new_val + ";"
+            updated = re.sub(pat, repl, updated)
+
+        # also fix quoted strings with customModule etc (some may reside here due to build phases)
+        changed, updated = replace_variants_in_text(updated, pairs)
+
+        if updated != s:
+            info(f"[build settings] {pbx}")
+            write_text(pbx, updated, dry)
+            patched += 1
+
+    ok(f"Build-settings files updated: {patched}")
+
+def step_extra_storyboards(project_root: Path, old, new, dry):
+    print(f"\n{B}Extra — Fix storyboard customModule=\"{old}\" → \"{new}\"{RESET}")
+    pairs = build_pairs(old,new)
+    fixed=0
+    for sb in project_root.rglob("*.storyboard"):
+        s = read_text(sb)
+        if s is None: continue
+        # specifically patch customModule="Old"
+        updated = s
+        for o,n in pairs:
+            updated = updated.replace(f'customModule="{o}"', f'customModule="{n}"')
+        # general fallback replace (won't hurt)
+        changed, updated = replace_variants_in_text(updated, pairs)
+        if updated != s:
+            info(f"[storyboard] {sb}")
+            write_text(sb, updated, dry); fixed += 1
+    ok(f"Storyboards patched: {fixed}")
+
+def step7_tips():
+    print(f"\n{B}Step 7 — Clean & Rebuild (manual){RESET}")
+    print(f"{DIM}Open the project in Xcode, then:{RESET}")
+    print(f"  - Product → Clean Build Folder   ({B}⌘⇧K{RESET})")
+    print(f"  - Product → Build                ({B}⌘B{RESET})")
+    print(f"If any item still shows in red, select it, open File Inspector and point Location to the renamed path.\n")
+
+# -------------------- Orchestrator --------------------
+def run(project_root: Path, new_name: str, dry_run=False, make_backup=True):
+    root = project_root.resolve()
+    if not root.exists():
+        err(f"路径不存在: {root}"); sys.exit(1)
+    if "/" in new_name or "\\" in new_name:
+        err("新工程名不能包含路径分隔符"); sys.exit(1)
+
+    old_name, new_name = step0_detect_names(root, new_name)
+    print(f"{B}== Xcode Rename Totally =={RESET}")
+    print(f"Root : {MAG}{root}{RESET}")
+    print(f"Old  : {YELLOW}{old_name}{RESET}")
+    print(f"New  : {GREEN}{new_name}{RESET}")
+    print(f"Dry  : {YELLOW}{dry_run}{RESET}\n")
+
+    # backup
+    if make_backup and not dry_run:
+        info("Backing up project folder (shallow copy, may take a moment)…")
+        bdir = backup_dir(root)
+        ok(f"Backup created at: {bdir}")
+
+    step1_project_and_text(root, old_name, new_name, dry_run)
+    step2_schemes(root, old_name, new_name, dry_run)
+    step3_folders_and_refs(root, old_name, new_name, dry_run)
+    step4_build_settings_extras(root, old_name, new_name, dry_run)
+    step_extra_storyboards(root, old_name, new_name, dry_run)
+    ok("All steps done.")
+    step7_tips()
+
+# -------------------- MAIN --------------------
+if __name__ == "__main__":
+    # ======= EDIT THESE TWO ONLY =======
+    PROJECT_ROOT = Path("/Users/lailai/Music/MarkdownCellDemo")  # e.g. "/Users/you/Desktop/myapp"
+    NEW_NAME     = "demo"                        # e.g. "MyAwesomeApp"
+    # ==================================
+
+    DRY_RUN     = False        # True 预演；False 实际改动
+    MAKE_BACKUP = True         # True 在项目同级创建备份副本
+
+    # Friendly reminder
+    info("Close Xcode before running. Commit or backup recommended.")
+    run(PROJECT_ROOT, NEW_NAME, dry_run=DRY_RUN, make_backup=MAKE_BACKUP)
